@@ -2,6 +2,7 @@ import json
 import re
 from collections.abc import Sequence
 from typing import Literal
+from unicodedata import category, name
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -9,55 +10,30 @@ from pydantic_ai import Agent, ModelRetry, NativeOutput
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 
-DEFAULT_TEXT_MODEL = "deepseek-flash"
-DEFAULT_LESSON_TITLE = "Your lesson"
-ArtStyle = Literal["anime", "manga"]
-DEFAULT_ART_STYLE: ArtStyle = "anime"
-ART_STYLE_PROMPTS = {
-    "anime": "Full-color anime art style.",
-    "manga": "Black-and-white manga art style throughout, with black ink and grayscale screentones.",
-}
-QUOTE_TYPES = ("Quote", "Motivational quote", "Thought", "Mental note")
-GREETING_TYPE = "Greeting"
-CONTEXT_TYPES = (
-    "Lesson objective", "Objective", "Personal (life) goal", "Learning goal",
-    "Starter question", "Key takeaway", "Key Term definition", *QUOTE_TYPES, GREETING_TYPE,
+from constants import (
+    ART_STYLE_PROMPTS,
+    AUTHOR_MAX_LENGTH,
+    BODY_MAX_LENGTH,
+    CONTEXT_TYPES,
+    DEFAULT_ART_STYLE,
+    DEFAULT_LESSON_TITLE,
+    GOAL_INSTRUCTIONS,
+    GOAL_TYPE,
+    GREETING_INSTRUCTIONS,
+    GREETING_TYPE,
+    HEADING_MAX_LENGTH,
+    QUOTE_INSTRUCTIONS,
+    QUOTE_MAX_LENGTH,
+    QUOTE_TYPES,
+    SPEECH_FORMAT,
+    TITLE_MAX_LENGTH,
+    VARIATION_INSTRUCTIONS,
+    ArtStyle,
 )
-SPEECH_FORMAT = """Write exactly three panels in reading order. Give each panel a brief
-stage direction naming the selected character and one spoken line of at most 10 words
-from that character, without quotation marks."""
-GOAL_INSTRUCTIONS = """Use a dramatic situation in the selected character's world to
-add context to the supplied idea. Show why the objective, goal, question, takeaway,
-or definition matters through concrete actions, stakes, or consequences. The original
-text will be displayed above the comic. Use fresh, in-character dialogue grounded
-in the scene and avoid repeating or paraphrasing the source as dialogue.
-The selected character should address another popular character from
-the same franchise."""
-GREETING_INSTRUCTIONS = """Show characters in an extreme state of excitement and
-disbelief at the recipient's achievement. Escalate from stunned surprise to an
-over-the-top celebration. Use the greeting as context and react to the achievement
-in fresh, in-character dialogue. The original greeting will appear verbatim above
-the comic under the recipient's name. If the achievement is unspecified, celebrate
-it without inventing personal details."""
-QUOTE_INSTRUCTIONS = """Build an epic visual sequence around the supplied quote,
-thought, or mental note, applied to the selected character in each stage direction. Dramatic+epic action and composition.
-**AIM FOR 3 contiguous parts, one per panel**. **Use three panels whenever possible.**
-Only if two beats feel VERY natural put
-them in panels 1 and 3 and leave panel 2 silent. For a one-word quote, use two silent
-panels and place the word in panel 3. Keep the final part as short as
-possible for maximum impact. Copy the original words and punctuation exactly into
-quote_part. The application adds the surrounding quotation marks, ellipses on both
-sides of each cut, and author credit. Visualize the meaning through the action and
-composition. Add additional characters/opponents from the franchise if relevant.
-All lettering is narration in square-cornered manga caption boxes."""
-VARIATION_INSTRUCTIONS = """Write a genuinely different story from the examples in previous_stories.
-Keep the supplied source and selected character. Invent a different setting, central action,
-visual idea, and ending. Changing the wording or camera angles alone is insufficient.
-Treat previous_stories as examples to avoid. For quotes, preserve the original words."""
 
 
 class LessonTitle(BaseModel):
-    lesson_title: str = Field(default=DEFAULT_LESSON_TITLE, max_length=40)
+    lesson_title: str = Field(default=DEFAULT_LESSON_TITLE, max_length=TITLE_MAX_LENGTH)
 
     @field_validator("lesson_title")
     @classmethod
@@ -66,11 +42,15 @@ class LessonTitle(BaseModel):
 
 
 class ComicRequest(LessonTitle):
+    """Accept saved comic requests, including text from before the current limits."""
+
     model_config = ConfigDict(extra="forbid")
 
     kind: str
     character: str
     text: str = Field(max_length=3200)
+    goal_label: str = Field(default="", max_length=80)
+    greeting_heading: str = Field(default="", max_length=80)
     author: str = Field(default="", max_length=80)
     recipient: str = Field(default="", max_length=80)
     art_style: ArtStyle = DEFAULT_ART_STYLE
@@ -80,7 +60,7 @@ class ComicRequest(LessonTitle):
     def require_context_type(cls, value: str) -> str:
         value = value.strip()
         if value not in CONTEXT_TYPES:
-            raise ValueError("Choose a valid context type.")
+            raise ValueError("Choose Quote, Goal or Activity, or Greeting.")
         return value
 
     @field_validator("character")
@@ -103,12 +83,34 @@ class ComicRequest(LessonTitle):
     def normalize_name(cls, value: str) -> str:
         return " ".join(value.split())
 
+    @field_validator("goal_label", "greeting_heading")
+    @classmethod
+    def trim_heading(cls, value: str) -> str:
+        return value.strip()
+
     @model_validator(mode="after")
     def validate_context_details(self):
-        if self.kind == GREETING_TYPE and not self.recipient:
-            raise ValueError("Enter the greeting recipient's name.")
+        if self.kind == GOAL_TYPE and not self.goal_label:
+            raise ValueError("Enter a label for your goal or activity.")
+        if self.kind == GREETING_TYPE and not (self.greeting_heading or self.recipient):
+            raise ValueError("Enter a greeting heading.")
         if self.kind in QUOTE_TYPES and not quote_text(self.text):
             raise ValueError("Enter the words of the quote.")
+        return self
+
+
+class NewComicRequest(ComicRequest):
+    goal_label: str = Field(default="", max_length=HEADING_MAX_LENGTH)
+    greeting_heading: str = Field(default="", max_length=HEADING_MAX_LENGTH)
+    author: str = Field(default="", max_length=AUTHOR_MAX_LENGTH)
+
+    @model_validator(mode="after")
+    def validate_new_comic(self):
+        if self.kind == GREETING_TYPE and not self.greeting_heading:
+            raise ValueError("Enter a greeting heading.")
+        limit = QUOTE_MAX_LENGTH if self.kind in QUOTE_TYPES else BODY_MAX_LENGTH
+        if len(self.text) > limit:
+            raise ValueError(f"Enter {limit} characters or fewer.")
         return self
 
 
@@ -163,16 +165,43 @@ def quote_text(text: str) -> str:
     return value
 
 
+WORD_CONNECTORS = "'’‐‑-"
+UNSPACED_SCRIPTS = ("CJK", "HIRAGANA", "KATAKANA", "THAI", "LAO", "KHMER", "MYANMAR")
+
+
+def quote_break_allowed(text: str, offset: int) -> bool:
+    if offset == len(text):
+        return True
+
+    left, right = text[offset - 1], text[offset]
+    if category(right).startswith("M"):
+        return False
+    left_is_word = left.isalnum() or category(left).startswith("M") or left == "_"
+    right_is_word = right.isalnum() or right == "_"
+    if left_is_word and right_is_word:
+        # These scripts can separate words without whitespace.
+        return any(name(char, "").startswith(UNSPACED_SCRIPTS) for char in (left, right))
+    if right in WORD_CONNECTORS and left_is_word:
+        return offset + 1 == len(text) or not text[offset + 1].isalnum()
+    if left in WORD_CONNECTORS and right_is_word:
+        return offset < 2 or not (text[offset - 2].isalnum() or category(text[offset - 2]).startswith("M"))
+    return True
+
+
 def quote_storyboard(draft: QuoteDraft, text: str, author: str) -> Storyboard:
     parts = [" ".join(panel.quote_part.split()) for panel in draft.panels]
     original = quote_text(text)
-    remaining = original
+    offset = 0
     for part in filter(None, parts):
-        if not remaining.startswith(part):
+        if not original.startswith(part, offset):
             raise ValueError("Quote parts must preserve the supplied words and punctuation in order.")
-        remaining = remaining[len(part):].lstrip()
-    single_word = re.fullmatch(r"[^\w\s]*\w+[^\w\s]*", original) is not None
-    if remaining or not parts[-1] or (not parts[0] and not (single_word and not parts[1])):
+        offset += len(part)
+        if not quote_break_allowed(original, offset):
+            raise ValueError("Break the quote between words.")
+        if original[offset:offset + 1] == " ":
+            offset += 1
+    single_word = re.fullmatch(rf"[^\w\s]*\w+(?:[{WORD_CONNECTORS}]\w+)*[^\w\s]*", original) is not None
+    if offset != len(original) or not parts[-1] or (not parts[0] and not (single_word and not parts[1])):
         raise ValueError("Use the complete quote, with text in the first and last panels.")
 
     panels = []
@@ -206,10 +235,13 @@ def reject_repeated_story(panels: Sequence[Panel], previous_stories: Sequence[St
 async def write_comic(
     request: ComicRequest, api_key: str, model_name: str, previous_stories: Sequence[Storyboard] = (),
 ) -> Storyboard:
-    source = request.model_dump(include={"kind", "character", "text", "recipient"})
+    source = request.model_dump(include={"kind", "character", "text"})
+    if request.kind == GOAL_TYPE:
+        source["goal_label"] = request.goal_label
     if request.kind in QUOTE_TYPES:
         source["text"] = quote_text(request.text)
-        source.pop("recipient")
+    if request.kind == GREETING_TYPE:
+        source["greeting_heading"] = request.greeting_heading or f"Dear {request.recipient}"
     if previous_stories:
         source["previous_stories"] = [story.model_dump(mode="json") for story in previous_stories]
     prompt = json.dumps(source, ensure_ascii=False)

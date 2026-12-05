@@ -3,6 +3,7 @@
 import json
 import re
 import subprocess
+import sys
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -10,8 +11,12 @@ from zipfile import ZipFile
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from caption_layout import CaptionLayout
 
+# The converter and relettering tool can both be run directly from media-tools.
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from comic_geometry import omni_canvas_size
 
-DETECTOR = Path(__file__).resolve().parents[1] / "comic-flow/static/speech-bubbles.js"
+
+DETECTOR = Path(__file__).resolve().parents[1] / "static" / "speech-bubbles.js"
 DIALOGUE_FONT = Path(__file__).resolve().parent / "fonts/Bangers-Regular.ttf"
 PUNCTUATION_FALLBACKS = {
     "‘": "'", "’": "'", "‚": "'", "“": '"', "”": '"', "„": '"',
@@ -20,21 +25,29 @@ PUNCTUATION_FALLBACKS = {
 DETECT_BUBBLES = """
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-const [file, width, height] = process.argv.slice(1);
-const { clearSpeechBubbles } = await import(pathToFileURL(file));
+const [file, width, height, mode] = process.argv.slice(1);
+const { clearCaptionBoxes, clearSpeechBubbles } = await import(pathToFileURL(file));
+const data = readFileSync(0);
 const bubbles = [];
-clearSpeechBubbles({ width: Number(width), height: Number(height), data: readFileSync(0) },
+const clear = mode === "caption" ? clearCaptionBoxes : clearSpeechBubbles;
+clear({ width: Number(width), height: Number(height), data },
   bubble => bubbles.push(bubble));
-process.stdout.write(JSON.stringify(bubbles));
+process.stdout.write(JSON.stringify(bubbles) + "\\n");
+if (mode) process.stdout.write(data);
 """
 
 
-def bubble_locations(image):
+def lettering_regions(image, *, replace=None):
+    command = ["node", "--input-type=module", "-e", DETECT_BUBBLES, str(DETECTOR), str(image.width), str(image.height)]
+    if replace:
+        command.append(replace)
     result = subprocess.run(
-        ["node", "--input-type=module", "-e", DETECT_BUBBLES, str(DETECTOR), str(image.width), str(image.height)],
-        input=image.tobytes(), stdout=subprocess.PIPE, check=True,
+        command, input=image.tobytes(), capture_output=True, check=True, timeout=10 if replace else None,
     )
-    pending = sorted(json.loads(result.stdout), key=lambda box: box["top"])
+    locations, _, pixels = result.stdout.partition(b"\n")
+    if replace:
+        image.frombytes(pixels)
+    pending = sorted(json.loads(locations), key=lambda box: box["top"])
     ordered = []
     while pending:
         first = pending.pop(0)
@@ -87,10 +100,13 @@ def draw_dialogue(layer, box, dialogue, scale_x, scale_y, offset_x, offset_y, le
         return (offset_x + x) * scale_x, (offset_y + y) * scale_y
 
     ink = box["lettering"]
-    x, y = position((ink["left"] + ink["right"]) / 2, (ink["top"] + ink["bottom"]) / 2)
+    center = box["center"]
+    x, y = position(center["x"], center["y"])
     draw = ImageDraw.Draw(layer)
-    max_width = box["width"] * scale_x * 0.72
-    max_height = box["height"] * scale_y * 0.62
+    width = 2 * min(center["x"] - box["left"], box["right"] - center["x"]) + 1
+    height = 2 * min(center["y"] - box["top"], box["bottom"] - center["y"]) + 1
+    max_width = width * scale_x * 0.72
+    max_height = height * scale_y * 0.62
     preferred_size = lettering.size
     missing = bytes(lettering.getmask("\U0010ffff"))
     unsupported = {char for char in set(dialogue) if not char.isspace() and bytes(lettering.getmask(char)) == missing}
@@ -125,6 +141,50 @@ def draw_dialogue(layer, box, dialogue, scale_x, scale_y, offset_x, offset_y, le
         (x - (left + right) / 2, y - (top + bottom) / 2),
         lines, font=font, spacing=spacing, align="center", fill="#17171e",
     )
+
+
+def draw_quote_caption(image, box, dialogue, lettering):
+    quote, separator, author = dialogue.rpartition("\n- ")
+    blocks = [(quote, 1), (f"- {author}", 0.75)] if separator else [(dialogue, 1)]
+    missing = bytes(lettering.getmask("\U0010ffff"))
+    if any(bytes(lettering.getmask(char)) == missing for char in set(dialogue) if not char.isspace()):
+        lettering = load_font(lettering.size, bold=True)
+    draw = ImageDraw.Draw(image)
+    horizontal_inset = 5
+    width = box["width"] - 2 * horizontal_inset
+    height = box["height"] * 0.84
+    for size in range(lettering.size, 7, -1):
+        spacing = max(1, round(size * 0.12))
+        lines = []
+        for text, scale in blocks:
+            font = lettering.font_variant(size=max(7, round(size * scale)))
+            wrapped = wrap_text(text, font, width)
+            bounds = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing, align="center")
+            lines.append((wrapped, font, bounds))
+        total_height = sum(bottom - top for _, _, (_, top, _, bottom) in lines) + spacing * (len(lines) - 1)
+        if total_height <= height and all(right - left <= width for _, _, (left, _, right, _) in lines):
+            break
+    else:
+        raise ValueError("The saved quote does not fit its caption box.")
+    x = (box["left"] + box["right"]) / 2
+    y = (box["top"] + box["bottom"] - total_height) / 2
+    for text, font, (left, top, right, bottom) in lines:
+        draw.multiline_text((x - (left + right) / 2, y - top), text, font=font, spacing=spacing, align="center", fill="#17171e")
+        y += bottom - top + spacing
+
+
+def reletter(image, panels, font, mode):
+    regions = lettering_regions(image, replace=mode)
+    if len(regions) != len(panels):
+        kind = "quote caption boxes" if mode == "caption" else "speech bubbles"
+        raise ValueError(f"Found {len(regions)} {kind}. The saved script has {len(panels)} text blocks.")
+    lettering = ImageFont.truetype(font, max(9, round(image.width * 16 / 9 * 0.021)))
+    for region, dialogue in zip(regions, panels, strict=True):
+        if mode == "caption":
+            draw_quote_caption(image, region, dialogue, lettering)
+        else:
+            draw_dialogue(image, region, dialogue, 1, 1, 0, 0, lettering)
+    return regions
 
 
 def lesson_caption(text, heading, width):
@@ -185,7 +245,7 @@ def lesson_caption(text, heading, width):
 
 
 def make_caption_overlay(
-    run, video_width, video_height, destination, dialogue_font=None, margin=None, *, regions_path=None,
+    run, video_width, video_height, destination, dialogue_font=None, margin=None, *, regions_path=None, quote_font=None,
 ):
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     request = manifest.get("request", {})
@@ -197,9 +257,7 @@ def make_caption_overlay(
         raise ValueError("The comic run needs saved source text and a three-panel storyboard.")
     with Image.open(run / "comic.png") as original:
         art = original.convert("RGBA")
-    target_width = round(art.height * 16 / 9)
-    canvas_width = max(art.width, target_width)
-    canvas_height = art.height if art.width <= target_width else (art.width * 9 + 8) // 16
+    canvas_width, canvas_height = omni_canvas_size(art.width, art.height)
     scale_x, scale_y = video_width / canvas_width, video_height / canvas_height
     offset_x, offset_y = (canvas_width - art.width) // 2, (canvas_height - art.height) // 2
     if abs(video_width / video_height - 16 / 9) > 0.01:
@@ -212,30 +270,36 @@ def make_caption_overlay(
     margin = margin if margin is not None else max(4, round(width * 0.017))
     if has_narration:
         layer = Image.new("RGBA", (video_width, video_height))
-        if regions_path is not None:
-            regions = json.loads(regions_path.read_text(encoding="utf-8"))
-            for region in regions:
-                x, y = region["x"], region["y"]
-                right_edge, bottom_edge = x + region["width"], y + region["height"]
-                if not (0 <= x < right_edge <= art.width and 0 <= y < bottom_edge <= art.height):
-                    raise ValueError("A caption cleanup region falls outside the original quote comic.")
-                patch_left = round((offset_x + x) * scale_x)
-                patch_top = round((offset_y + y) * scale_y)
-                patch_width = round((offset_x + right_edge) * scale_x) - patch_left
-                patch_height = round((offset_y + bottom_edge) * scale_y) - patch_top
-                if patch_width > 0 and patch_height > 0:
-                    patch = art.crop((x, y, right_edge, bottom_edge))
-                    layer.paste(patch.resize((patch_width, patch_height), Image.Resampling.LANCZOS), (patch_left, patch_top))
+        regions = json.loads(regions_path.read_text(encoding="utf-8")) if regions_path else []
+        if quote_font is not None:
+            lines = [panel["dialogue"] for panel in panels if panel["dialogue"].strip()]
+            for box in reletter(art, lines, str(quote_font), "caption"):
+                regions.append({"x": box["left"], "y": box["top"], "width": box["width"], "height": box["height"]})
+        for region in regions:
+            x, y = region["x"], region["y"]
+            right_edge, bottom_edge = x + region["width"], y + region["height"]
+            if not (0 <= x < right_edge <= art.width and 0 <= y < bottom_edge <= art.height):
+                raise ValueError("A caption cleanup region falls outside the original quote comic.")
+            patch_left = round((offset_x + x) * scale_x)
+            patch_top = round((offset_y + y) * scale_y)
+            patch_width = round((offset_x + right_edge) * scale_x) - patch_left
+            patch_height = round((offset_y + bottom_edge) * scale_y) - patch_top
+            if patch_width > 0 and patch_height > 0:
+                patch = art.crop((x, y, right_edge, bottom_edge))
+                layer.paste(patch.resize((patch_width, patch_height), Image.Resampling.LANCZOS), (patch_left, patch_top))
         layer.save(destination)
         return CaptionLayout(destination, video_height, 0, left, top, width, bottom - top, margin)
 
-    bubbles = bubble_locations(art)
+    bubbles = lettering_regions(art)
     if len(bubbles) != len(panels):
         raise ValueError(f"Found {len(bubbles)} speech bubbles in the comic. Three are needed to place dialogue.")
     kind = request.get("kind") or "Lesson Objective"
     heading = {"objectives": "Lesson Objective", "definitions": "Key Term Definition"}.get(kind, kind.title())
-    if kind == "Greeting" and request.get("recipient"):
-        heading = f'Dear {request["recipient"]}'
+    if kind == "Goal" and request.get("goal_label"):
+        heading = request["goal_label"]
+    elif kind == "Greeting":
+        recipient = request.get("recipient")
+        heading = request.get("greeting_heading") or (f"Dear {recipient}" if recipient else "Greeting")
     caption = lesson_caption(objective, heading, width)
     video_top = max(0, caption.height - top)
     caption_top = video_top + top - caption.height

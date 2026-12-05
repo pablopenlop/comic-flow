@@ -101,6 +101,28 @@ function clearInterior(data, stride, regions, mark, box, fillColor, caption) {
   };
 }
 
+function bubbleCenter(regions, stride, mark, box) {
+  const rows = new Uint32Array(box.height);
+  const columns = new Uint32Array(box.width);
+  for (let y = 0; y < box.height; y++) {
+    const start = (box.top + y) * stride + box.left;
+    for (let x = 0; x < box.width; x++) {
+      if (regions[start + x] === mark) {
+        rows[y]++;
+        columns[x]++;
+      }
+    }
+  }
+
+  // Use the broad part of the bubble on each axis so a narrow tail doesn't shift the center.
+  function centerOfBody(spans) {
+    const minimum = spans.reduce((peak, span) => Math.max(peak, span), 0) / 2;
+    const inBody = span => span >= minimum;
+    return (spans.findIndex(inBody) + spans.findLastIndex(inBody)) / 2;
+  }
+  return { x: box.left + centerOfBody(columns), y: box.top + centerOfBody(rows) };
+}
+
 function clearLettering({ data, width, height }, onBox, caption) {
   const size = width * height;
   const minBubbleWidth = Math.max(18, Math.min(width, height) * 0.1);
@@ -148,7 +170,7 @@ function clearLettering({ data, width, height }, onBox, caption) {
     const lettering = clearInterior(data, width, regions, mark, box, color, caption);
     if (lettering) {
       cleared++;
-      onBox(caption ? box : { ...box, lettering, color });
+      onBox(caption ? box : { ...box, lettering, color, center: bubbleCenter(regions, width, mark, box) });
     }
   }
   return cleared;

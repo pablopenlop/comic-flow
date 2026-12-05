@@ -147,7 +147,7 @@ def convert(
 
 def convert_comic(
     source: Path, destinations: list[Path], mode: str, run: Path, dialogue_font: Path | None = None,
-    margin: int | None = None, crossfade_seconds: float | None = None,
+    margin: int | None = None, crossfade_seconds: float | None = None, *, quote_font: Path | None = None,
 ) -> None:
     from caption_overlay import make_caption_overlay
 
@@ -164,7 +164,7 @@ def convert_comic(
         regions = source.with_suffix(".captions.json")
         layout = make_caption_overlay(
             run, width, height, overlay, dialogue_font, margin,
-            regions_path=regions if regions.is_file() else None,
+            regions_path=regions if regions.is_file() else None, quote_font=quote_font,
         )
         for destination in destinations:
             convert(source, destination, mode, layout, crossfade_seconds)
@@ -184,11 +184,14 @@ def main() -> None:
     parser.add_argument("--comic-run", type=Path, help="Comic Flow run folder for dialogue and the lesson caption")
     parser.add_argument("--format", choices=("gif", "mov", "both"), help="Output format (defaults to GIF)")
     parser.add_argument("--dialogue-font", type=Path, help="Custom OTF, TTF, or single-font ZIP for speech bubbles")
+    parser.add_argument("--quote-font", type=Path, help="Redraw quote captions with this OTF or TTF font")
     parser.add_argument("--margin", type=int, help="White border size in pixels for a captioned export")
     parser.add_argument("--crossfade-seconds", type=float, help="Fit the full source to this length before the overlap")
     args = parser.parse_args()
     if args.dialogue_font and not args.comic_run:
         parser.error("--dialogue-font requires --comic-run")
+    if args.quote_font and not args.comic_run:
+        parser.error("--quote-font requires --comic-run")
     if args.margin is not None and (not args.comic_run or args.margin < 0):
         parser.error("--margin requires --comic-run and a nonnegative pixel count")
     if args.crossfade_seconds is not None and (
@@ -218,7 +221,7 @@ def main() -> None:
             if args.comic_run:
                 convert_comic(
                     source, staged, args.mode, args.comic_run.resolve(), args.dialogue_font,
-                    args.margin, args.crossfade_seconds,
+                    args.margin, args.crossfade_seconds, quote_font=args.quote_font,
                 )
             else:
                 for path in staged:

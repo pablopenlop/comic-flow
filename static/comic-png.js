@@ -1,7 +1,50 @@
-export function contextHeading(kind, recipient) {
-  if (kind === "Greeting" && recipient) return `Dear ${recipient}`;
+export function omniCanvasSize(width, height) {
+  const targetWidth = Math.round(height * 16 / 9);
+  if (width <= targetWidth) return [targetWidth, height];
+  return [width, Math.round(width * 9 / 16)];
+}
+
+export function contextHeading({ kind, recipient, goal_label: goalLabel, greeting_heading: greetingHeading }) {
+  if (kind === "Goal" && goalLabel) return goalLabel;
+  if (kind === "Greeting") return greetingHeading || (recipient ? `Dear ${recipient}` : "Greeting");
   const name = { objectives: "Lesson objective", definitions: "Key term definition" }[kind];
   return (name ?? kind ?? "Lesson objective").replace(/\b[a-z]/gu, letter => letter.toUpperCase());
+}
+
+export function canEnhanceText(comic) {
+  if (comic.panels.length !== 3) return false;
+  if (comic.lettering === "caption") return comic.panels.some(panel => panel.dialogue.trim());
+  return comic.lettering === "speech" && comic.panels.every(panel => panel.dialogue.trim());
+}
+
+const replacementChoices = new Map();
+
+export function shouldReplaceText(runId) {
+  return replacementChoices.get(runId) ?? true;
+}
+
+export function setTextReplacement(runId, enabled) {
+  replacementChoices.set(runId, enabled);
+  document.dispatchEvent(new CustomEvent("comic-flow:replacement", { detail: { runId, enabled } }));
+}
+
+export function reletteredPngUrl(runId) {
+  return `/api/runs/${runId}/relettered.png`;
+}
+
+async function loadArtwork(image, reletterRunId) {
+  if (reletterRunId) {
+    const response = await fetch(reletteredPngUrl(reletterRunId));
+    if (!response.ok) {
+      const { detail } = await response.json().catch(() => ({}));
+      throw new Error(detail || "Couldn’t replace the lettering.");
+    }
+    return createImageBitmap(await response.blob());
+  }
+  const artwork = new Image();
+  artwork.src = image;
+  await artwork.decode();
+  return artwork;
 }
 
 function captionLines(context, value, maxWidth) {
@@ -31,19 +74,16 @@ function captionLines(context, value, maxWidth) {
   return lines;
 }
 
-export async function renderComicPng(canvas, image, title, captionText, request, lessonTitle = title.textContent) {
-  const artwork = new Image();
-  artwork.src = image;
-  const value = captionText.textContent;
-  const direction = getComputedStyle(captionText).direction;
-  const titleDirection = getComputedStyle(title).direction;
+export async function renderComicPng(canvas, image, captionText, request, { reletterRunId } = {}) {
+  const value = captionText?.textContent ?? "";
+  const direction = captionText ? getComputedStyle(captionText).direction : "ltr";
   const style = getComputedStyle(document.querySelector("#caption"));
   const headingStyle = getComputedStyle(document.querySelector("#caption-heading"));
-  const titleStyle = getComputedStyle(document.querySelector("#comic-title"));
   const captionTextStyle = getComputedStyle(document.querySelector("#caption-text"));
-  const heading = contextHeading(request.kind, request.recipient);
-  await artwork.decode();
-  const width = artwork.naturalWidth;
+  const heading = contextHeading(request);
+  const artwork = await loadArtwork(image, reletterRunId);
+  const width = artwork.naturalWidth ?? artwork.width;
+  const height = artwork.naturalHeight ?? artwork.height;
   const margin = Math.max(12, Math.round(width * 0.035));
   canvas.width = width + margin * 2;
   const context = canvas.getContext("2d");
@@ -58,31 +98,17 @@ export async function renderComicPng(canvas, image, title, captionText, request,
   const headingFont = `${headingStyle.fontWeight} ${headingSize}px ${headingStyle.fontFamily}`;
   const headingHeight = Math.round(headingSize * 1.75);
   const headingPadding = Math.round(headingSize * 0.65);
-  const titleSize = Math.round(width * 0.052);
-  const titleFont = `${titleStyle.fontStyle} ${titleStyle.fontWeight} ${titleSize}px ${titleStyle.fontFamily}`;
-  const titleLineHeight = titleSize * 1.15;
-  context.font = titleFont;
-  const titleLines = captionLines(context, lessonTitle, width);
   context.font = font;
   const lines = captionLines(context, value, width - inset * 2);
   const topInset = Math.max(inset, Math.ceil(headingHeight / 2) + gap);
   const frameHeight = Math.ceil(lines.length * lineHeight + topInset + inset);
-  const frameTop = Math.ceil(margin + titleLines.length * titleLineHeight + gap + headingHeight / 2);
-  const artworkTop = value
-    ? frameTop + frameHeight + gap
-    : Math.ceil(margin + titleLines.length * titleLineHeight + gap);
-  canvas.height = artworkTop + artwork.naturalHeight + margin;
+  const frameTop = Math.ceil(margin + headingHeight / 2);
+  const artworkTop = value ? frameTop + frameHeight + gap : margin;
+  canvas.height = artworkTop + height + margin;
   context.fillStyle = "#fffcf4";
   context.fillRect(0, 0, canvas.width, canvas.height);
-  context.fillStyle = titleStyle.color;
-  context.font = titleFont;
-  context.direction = titleDirection;
-  context.textAlign = "left";
-  context.textBaseline = "middle";
-  for (const [index, line] of titleLines.entries()) {
-    context.fillText(line, margin, margin + (index + 0.5) * titleLineHeight);
-  }
   context.drawImage(artwork, margin, artworkTop);
+  artwork.close?.();
   if (!value) return;
   context.fillStyle = style.borderTopColor;
   context.fillRect(margin, frameTop, width, frameHeight);
@@ -91,6 +117,7 @@ export async function renderComicPng(canvas, image, title, captionText, request,
   context.font = headingFont;
   context.direction = "ltr";
   context.textAlign = "left";
+  context.textBaseline = "middle";
   context.fillStyle = headingStyle.backgroundColor;
   const headingLeft = margin + inset;
   const headingWidth = Math.min(width - inset * 2, Math.ceil(context.measureText(heading).width) + headingPadding * 2);
@@ -108,10 +135,14 @@ export async function renderComicPng(canvas, image, title, captionText, request,
   }
 }
 
-export async function downloadComicPng(canvas, id) {
+export async function encodeComicPng(canvas) {
   const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
   if (!blob) throw new Error("PNG export failed.");
-  const url = URL.createObjectURL(blob);
+  return blob;
+}
+
+export async function downloadComicPng(canvas, id) {
+  const url = URL.createObjectURL(await encodeComicPng(canvas));
   const link = document.createElement("a");
   link.href = url;
   link.download = `comic-${id.slice(0, 8)}.png`;

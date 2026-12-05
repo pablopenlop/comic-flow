@@ -7,7 +7,9 @@ from collections.abc import Iterable
 from contextlib import suppress
 from datetime import datetime, timezone
 from html import escape
+from io import BytesIO
 from pathlib import Path
+from shutil import rmtree
 from struct import unpack
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError, URLError
@@ -18,24 +20,32 @@ from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from PIL import Image
 from pydantic import BaseModel, Field
 from pydantic_ai.exceptions import AgentRunError, ModelConnectionError, ModelHTTPError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from characters import CHARACTER_GROUPS
-from planning import (
-    CONTEXT_TYPES,
+from comic_geometry import omni_canvas_size
+from constants import (
+    AUTHOR_MAX_LENGTH,
+    BODY_MAX_LENGTH,
     DEFAULT_ART_STYLE,
     DEFAULT_LESSON_TITLE,
     DEFAULT_TEXT_MODEL,
-    GREETING_TYPE,
-    QUOTE_TYPES,
+    GOAL_TYPE,
+    HEADING_MAX_LENGTH,
+    QUOTE_MAX_LENGTH,
+    TITLE_MAX_LENGTH,
     ArtStyle,
+)
+from planning import (
     ComicRequest,
     LessonTitle,
+    NewComicRequest,
     Storyboard,
     image_prompt,
     write_comic,
@@ -43,8 +53,9 @@ from planning import (
 
 ROOT = Path(__file__).resolve().parent
 RUNS = ROOT / "runs"
-CONVERTER = ROOT.parent / "gif" / "boomerang.py"
+CONVERTER = ROOT / "media-tools" / "boomerang.py"
 GALLERY_FONT = CONVERTER.parent / "fonts" / "XL-TightBoo.otf"
+QUOTE_CAPTION_FONT = GALLERY_FONT.with_name("Uchiyama.otf")
 MEDIA_TYPES = {".mp4": "video/mp4", ".mov": "video/quicktime", ".gif": "image/gif"}
 IMAGE_SETTINGS = {
     "model": "gpt-image-2.5-flare",
@@ -59,6 +70,7 @@ OMNI_PROMPT = (
     "Include epic wind motion on robes and hair if it makes sense.  Preserve the panel layout."
 )
 PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+PNG_END = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
 
 
 class CaptionRegion(BaseModel):
@@ -81,17 +93,22 @@ class VariantOptions(LessonTitle, RenderOptions):
     pass
 
 
+class ProcessMovieOptions(BaseModel):
+    enhance_text: bool = False
+
+
 app = FastAPI(title="Comic Flow", docs_url=None, redoc_url=None)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 active_renders: set[UUID] = set()
 active_animations: set[UUID] = set()
 active_processing: set[tuple[UUID, str]] = set()
+active_deletions: set[UUID] = set()
 
 
 @app.middleware("http")
 async def local_requests(request: Request, call_next):
-    if request.method == "POST" and request.headers.get("sec-fetch-site") == "cross-site":
+    if request.method in {"POST", "DELETE"} and request.headers.get("sec-fetch-site") == "cross-site":
         return JSONResponse({"detail": "Open Comic Flow directly in the browser."}, status_code=403)
     response = await call_next(request)
     path = request.url.path
@@ -116,7 +133,7 @@ def setting(name: str, *fallback_paths: Path) -> str | None:
 def require_key(name: str, *fallback_paths: Path) -> str:
     if key := setting(name, *fallback_paths):
         return key
-    raise HTTPException(503, f"Set {name} in comic-flow/.env or in the server environment.")
+    raise HTTPException(503, f"Set {name} in the project’s .env file or in the server environment.")
 
 
 def load_run(run_id: UUID):
@@ -124,7 +141,10 @@ def load_run(run_id: UUID):
     manifest = directory / "manifest.json"
     if not manifest.is_file():
         raise HTTPException(404, "Comic was not found.")
-    run = json.loads(manifest.read_text(encoding="utf-8"))
+    try:
+        run = json.loads(manifest.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise HTTPException(404, "Comic was not found.") from error
     if "script" not in run and not (directory / "comic.png").is_file():
         raise HTTPException(404, "Comic was not found.")
     return directory, run
@@ -158,10 +178,11 @@ def media_entry(run_id: UUID, path: Path) -> dict:
 
 
 def gallery_media(run_id: UUID, directory: Path) -> list[dict]:
-    files = [
-        media_entry(run_id, path) for path in directory.iterdir()
-        if path.suffix.lower() in MEDIA_TYPES and not path.is_symlink() and path.is_file()
-    ]
+    files = []
+    for path in directory.iterdir():
+        if path.suffix.lower() in MEDIA_TYPES and not path.is_symlink() and path.is_file():
+            with suppress(FileNotFoundError):
+                files.append(media_entry(run_id, path))
     return sorted(files, key=lambda entry: (entry["modified"], entry["name"]), reverse=True)
 
 
@@ -190,7 +211,11 @@ def gallery():
             _, run = load_run(run_id)
             card = comic_response(run_id, directory, run)
             card["media"] = gallery_media(run_id, directory)
-            cards.append((image.stat().st_mtime, card))
+            rendered_at = image.stat().st_mtime
+            card["created_at"] = run.get("created_at") or datetime.fromtimestamp(
+                getattr(directory.stat(), "st_birthtime", rendered_at), timezone.utc,
+            ).isoformat()
+            cards.append((rendered_at, card))
         except (HTTPException, OSError, ValueError, KeyError):
             continue
     return [card for _, card in sorted(cards, key=lambda row: row[0], reverse=True)]
@@ -202,49 +227,99 @@ def get_media(run_id: UUID, name: str):
     return FileResponse(path, media_type=MEDIA_TYPES[path.suffix.lower()])
 
 
-def export_movie(source: Path, destinations: tuple[Path, Path]) -> None:
-    dependencies = (
-        source, source.parent / "manifest.json", source.parent / "comic.png", CONVERTER,
-        CONVERTER.with_name("caption_overlay.py"), GALLERY_FONT, ROOT / "static" / "speech-bubbles.js",
-    )
+@app.delete("/api/runs/{run_id}/media/{name}", status_code=204)
+async def delete_media(run_id: UUID, name: str):
+    path = local_media(run_id, name)
+    if (run_id, name) in active_processing:
+        raise HTTPException(409, "Wait for the movie to finish processing before deleting this file.")
+    sidecar_suffix = ".captions.json" if path.suffix.lower() == ".mp4" else ".export.json"
+    sidecar = path.with_suffix(sidecar_suffix)
+    try:
+        if sidecar.exists() or sidecar.is_symlink():
+            with TemporaryDirectory(dir=path.parent) as temp:
+                staged = path.rename(Path(temp) / path.name)
+                try:
+                    sidecar.unlink(missing_ok=True)
+                except OSError:
+                    staged.rename(path)
+                    raise
+        else:
+            path.unlink()
+    except FileNotFoundError as error:
+        raise HTTPException(404, "Media file was not found.") from error
+    except OSError as error:
+        raise HTTPException(500, "Comic Flow could not delete this file.") from error
+
+
+def quote_caption_font() -> Path:
+    return QUOTE_CAPTION_FONT if QUOTE_CAPTION_FONT.is_file() else GALLERY_FONT
+
+
+def export_movie(source: Path, destinations: tuple[Path, Path], quote_font: Path | None = None) -> None:
+    run_directory = source.parent
+    dependencies = [
+        source, run_directory / "manifest.json", run_directory / "comic.png", CONVERTER,
+        CONVERTER.with_name("caption_overlay.py"), CONVERTER.with_name("caption_layout.py"),
+        ROOT / "comic_geometry.py", GALLERY_FONT, ROOT / "static" / "speech-bubbles.js",
+    ]
     regions = source.with_suffix(".captions.json")
     if regions.is_file():
-        dependencies += (regions,)
-    updated = max(path.stat().st_mtime_ns for path in dependencies)
-    if all(path.is_file() and path.stat().st_mtime_ns >= updated for path in destinations):
-        return
-    with TemporaryDirectory(dir=source.parent) as temp:
+        dependencies.append(regions)
+    options = [
+        "--comic-run", str(run_directory), "--mode", "crossfade", "--crossfade-seconds", "3",
+        "--format", "both", "--margin", "12", "--dialogue-font", str(GALLERY_FONT),
+    ]
+    if quote_font is not None:
+        dependencies.append(quote_font)
+        options.extend(("--quote-font", str(quote_font)))
+    inputs = {}
+    for path in dependencies:
+        stat = path.stat()
+        inputs[str(path)] = [stat.st_mtime_ns, stat.st_size]
+    cache_key = json.dumps({"inputs": inputs, "options": options}, sort_keys=True)
+    cache_file = destinations[0].with_suffix(".export.json")
+    if not cache_file.is_symlink() and all(path.is_file() and path.stat().st_size for path in destinations):
+        with suppress(OSError, UnicodeError):
+            if cache_file.read_text(encoding="utf-8") == cache_key:
+                return
+
+    with TemporaryDirectory(dir=run_directory) as temp:
         staged = [Path(temp) / path.name for path in destinations]
-        command = [
-            sys.executable, str(CONVERTER), str(source), str(staged[0]), "--comic-run", str(source.parent),
-            "--mode", "crossfade", "--crossfade-seconds", "3", "--format", "both", "--margin", "12",
-            "--dialogue-font", str(GALLERY_FONT),
-        ]
+        command = [sys.executable, str(CONVERTER), str(source), str(staged[0]), *options]
         result = subprocess.run(command, capture_output=True, text=True, timeout=180)
         if result.returncode:
             detail = result.stderr.strip().splitlines()
             raise ValueError(detail[-1] if detail else "FFmpeg could not process this movie.")
         if not all(path.is_file() and path.stat().st_size for path in staged):
             raise ValueError("The export did not produce both a MOV and a GIF.")
+        staged_cache = Path(temp) / cache_file.name
+        staged_cache.write_text(cache_key, encoding="utf-8")
         for path, output in zip(destinations, staged):
             output.replace(path)
+        staged_cache.replace(cache_file)
 
 
 @app.post("/api/runs/{run_id}/media/{name}/process")
-async def process_movie(run_id: UUID, name: str):
+async def process_movie(run_id: UUID, name: str, options: ProcessMovieOptions | None = None):
     source = local_media(run_id, name)
     if source.suffix.lower() != ".mp4":
         raise HTTPException(422, "Choose an original Omni MP4 to process.")
-    key = (run_id, name)
-    if key in active_processing:
-        raise HTTPException(409, "This movie is already processing.")
-    prefix = f"{source.stem}-captioned-crossfade"
+    quote_font = None
+    if options and options.enhance_text:
+        _, run = load_run(run_id)
+        if run.get("script", {}).get("lettering") == "caption":
+            quote_font = quote_caption_font()
+    variant = "enhanced" if quote_font is not None else "captioned"
+    prefix = f"{source.stem}-{variant}-crossfade"
     destinations = tuple(source.with_name(f"{prefix}.{extension}") for extension in ("gif", "mov"))
+    keys = {(run_id, path.name) for path in (source, *destinations)}
+    if not active_processing.isdisjoint(keys):
+        raise HTTPException(409, "This movie is already processing.")
     if any(path.is_symlink() for path in destinations):
         raise HTTPException(409, "An export path is a symbolic link.")
-    active_processing.add(key)
+    active_processing.update(keys)
     try:
-        await run_in_threadpool(export_movie, source, destinations)
+        await run_in_threadpool(export_movie, source, destinations, quote_font)
         return {"files": [media_entry(run_id, path) for path in destinations]}
     except subprocess.TimeoutExpired as error:
         raise HTTPException(504, "The movie export timed out. Try again.") from error
@@ -253,7 +328,7 @@ async def process_movie(run_id: UUID, name: str):
     except OSError as error:
         raise HTTPException(500, "Comic Flow could not save the processed movie files.") from error
     finally:
-        active_processing.remove(key)
+        active_processing.difference_update(keys)
 
 
 def save_run(directory: Path, run: dict):
@@ -273,15 +348,18 @@ def index():
         f'<optgroup label="{escape(label)}">\n{select_options(characters)}\n</optgroup>'
         for label, characters in sorted(CHARACTER_GROUPS.items()) if characters
     )
-    name_fields = dict.fromkeys(QUOTE_TYPES, "author")
-    name_fields[GREETING_TYPE] = "recipient"
-    context_options = "\n".join(
-        f'<option value="{escape(kind)}" data-name-field="{name_fields.get(kind, "")}">{escape(kind)}</option>'
-        for kind in CONTEXT_TYPES
-    )
-    return page.replace("<!-- context-options -->", context_options, 1).replace(
-        "<!-- character-options -->", character_options, 1,
-    )
+    replacements = {
+        "default-title": escape(DEFAULT_LESSON_TITLE, quote=True),
+        "character-options": character_options,
+        "title-limit": TITLE_MAX_LENGTH,
+        "heading-limit": HEADING_MAX_LENGTH,
+        "author-limit": AUTHOR_MAX_LENGTH,
+        "quote-limit": QUOTE_MAX_LENGTH,
+        "body-limit": BODY_MAX_LENGTH,
+    }
+    for field, value in replacements.items():
+        page = page.replace(f"<!-- {field} -->", str(value))
+    return page
 
 
 async def write_and_save_script(
@@ -305,7 +383,11 @@ async def write_and_save_script(
     run_id = uuid4()
     directory = RUNS / str(run_id)
     directory.mkdir(parents=True)
-    run = {"request": request.model_dump(mode="json"), "script": story.model_dump(mode="json")}
+    run = {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "request": request.model_dump(mode="json"),
+        "script": story.model_dump(mode="json"),
+    }
     if variant_of is not None:
         run["variant_of"] = str(variant_of)
     save_run(directory, run)
@@ -313,7 +395,7 @@ async def write_and_save_script(
 
 
 @app.post("/api/comics", status_code=201)
-async def create_script(request: ComicRequest):
+async def create_script(request: NewComicRequest):
     return await write_and_save_script(request)
 
 
@@ -322,7 +404,11 @@ async def create_variant(run_id: UUID, options: VariantOptions):
     _, source = load_run(run_id)
     if "script" not in source:
         raise HTTPException(422, "This comic has no saved storyboard to vary.")
-    request = ComicRequest.model_validate({**source["request"], **options.model_dump()})
+    saved_request = source["request"]
+    request_data = {**saved_request, **options.model_dump()}
+    if saved_request["kind"] == GOAL_TYPE:
+        request_data["goal_label"] = saved_request.get("goal_label") or GOAL_TYPE
+    request = ComicRequest.model_validate(request_data)
     previous_stories = [Storyboard.model_validate(source["script"])]
     ancestor = source
     for _ in range(2):
@@ -445,11 +531,16 @@ async def animate_comic(run_id: UUID, animation: AnimationRequest):
     try:
         with original.open("rb") as source:
             width, height = png_dimensions(source.read(24))
-        target_width = round(height * 16 / 9)
-        expected = (target_width, height) if width <= target_width else (width, (width * 9 + 8) // 16)
-        if png_dimensions(base64.b64decode(animation.image, validate=True)) != expected:
-            raise ValueError("Unexpected canvas dimensions")
-    except ValueError as error:
+        image_bytes = base64.b64decode(animation.image, validate=True)
+        if not image_bytes.endswith(PNG_END) or png_dimensions(image_bytes) != omni_canvas_size(width, height):
+            raise ValueError("Incomplete PNG or unexpected canvas dimensions")
+        with Image.open(BytesIO(image_bytes), formats=["PNG"]) as image:
+            if image.is_animated:
+                raise ValueError("Expected a still PNG")
+            image.verify()
+        with Image.open(BytesIO(image_bytes), formats=["PNG"]) as image:
+            image.load()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as error:
         raise HTTPException(422, "Prepare a padded PNG for this comic before submitting it.") from error
     lettering = run.get("script", {}).get("lettering", "speech")
     regions = animation.caption_regions
@@ -487,6 +578,35 @@ def get_comic(run_id: UUID):
     return comic_response(run_id, directory, run)
 
 
+@app.delete("/api/runs/{run_id}", status_code=204)
+async def delete_comic(run_id: UUID):
+    directory = RUNS / str(run_id)
+    pending = RUNS / f".deleting-{run_id}"
+    if directory.is_symlink() or pending.is_symlink():
+        raise HTTPException(404, "Comic was not found.")
+    if run_id in active_deletions:
+        raise HTTPException(409, "This comic is already being deleted.")
+    if run_id in active_renders or run_id in active_animations or any(
+        active_id == run_id for active_id, _ in active_processing
+    ):
+        raise HTTPException(409, "Wait for the comic to finish generating or processing before deleting it.")
+    try:
+        if not pending.is_dir():
+            load_run(run_id)
+            directory.rename(pending)
+    except FileNotFoundError as error:
+        raise HTTPException(404, "Comic was not found.") from error
+    except OSError as error:
+        raise HTTPException(500, "Comic Flow couldn’t delete this comic.") from error
+    active_deletions.add(run_id)
+    try:
+        await run_in_threadpool(rmtree, pending)
+    except OSError as error:
+        raise HTTPException(500, "Comic Flow couldn’t remove all the files. Try deleting the comic again.") from error
+    finally:
+        active_deletions.remove(run_id)
+
+
 @app.get("/api/runs/{run_id}/comic.png")
 def comic_image(run_id: UUID):
     directory, _ = load_run(run_id)
@@ -494,3 +614,30 @@ def comic_image(run_id: UUID):
     if not image.is_file():
         raise HTTPException(404, "Finished comic was not found.")
     return FileResponse(image, media_type="image/png")
+
+
+@app.get("/api/runs/{run_id}/relettered.png")
+def relettered_image(run_id: UUID):
+    directory, run = load_run(run_id)
+    image = directory / "comic.png"
+    if directory.is_symlink() or image.is_symlink() or not image.is_file():
+        raise HTTPException(404, "Finished comic was not found.")
+    script = run.get("script", {})
+    mode = script.get("lettering", "speech")
+    dialogue = [panel.get("dialogue", "") for panel in script.get("panels", [])]
+    lines = [line for line in dialogue if line.strip()]
+    if mode not in {"speech", "caption"} or len(dialogue) != 3 or not lines or (mode == "speech" and len(lines) != 3):
+        raise HTTPException(422, "Replacing lettering needs a saved three-panel script.")
+    font = quote_caption_font() if mode == "caption" else GALLERY_FONT
+    command = [sys.executable, str(CONVERTER.with_name("reletter.py")), str(image), str(font), mode]
+    try:
+        result = subprocess.run(command, input=json.dumps(lines).encode(), capture_output=True, timeout=15)
+    except subprocess.TimeoutExpired as error:
+        raise HTTPException(504, "Replacing lettering timed out. Try again.") from error
+    except OSError as error:
+        raise HTTPException(500, "Comic Flow couldn’t replace the lettering.") from error
+    if result.returncode == 2:
+        raise HTTPException(422, result.stderr.decode(errors="replace").strip())
+    if result.returncode or not result.stdout.startswith(PNG_HEADER):
+        raise HTTPException(500, "Comic Flow couldn’t replace the lettering.")
+    return Response(result.stdout, media_type="image/png", headers={"Cache-Control": "no-store"})

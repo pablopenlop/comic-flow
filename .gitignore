@@ -7,7 +7,7 @@ __pycache__/
 .mypy_cache/
 .pytest_cache/
 
-/comic-flow/runs/
-/gif/gif/
-/gif/mp4/
-/prototype/
+/runs/
+/media-tools/gif/
+/media-tools/mp4/
+/media-tools/fonts/local/

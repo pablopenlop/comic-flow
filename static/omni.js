@@ -1,12 +1,11 @@
 import { clearCaptionBoxes, clearSpeechBubbles, flood } from "./speech-bubbles.js?v=2";
-import { mediaRequest, processMovie, publishMedia } from "./media.js";
+import { requestJson } from "./api.js";
+import { omniCanvasSize, shouldReplaceText } from "./comic-png.js";
+import { processMovie, publishMedia } from "./media.js";
 
 const editor = document.querySelector("#omni-editor");
-const open = document.querySelector("#open-omni");
 const art = document.querySelector("#omni-art");
 const preview = document.querySelector("#omni-preview");
-const tool = document.querySelector("#omni-tool");
-const clearOption = tool.querySelector('option[value="bubble"]');
 const instructions = document.querySelector("#omni-instructions");
 const undo = document.querySelector("#omni-undo");
 const status = document.querySelector("#omni-status");
@@ -23,13 +22,11 @@ let quoteMode = false;
 let drag;
 let opening = false;
 const savedVideos = new Map();
+const automaticCaptionRegions = [];
 const history = [];
 
 function renderPreview() {
-  const targetWidth = Math.round(art.height * 16 / 9);
-  // Older comics can be wider than 16:9. Pad those above and below.
-  const width = Math.max(art.width, targetWidth);
-  const height = width === targetWidth ? art.height : Math.round(width * 9 / 16);
+  const [width, height] = omniCanvasSize(art.width, art.height);
   if (preview.width !== width || preview.height !== height) {
     preview.width = width;
     preview.height = height;
@@ -70,7 +67,7 @@ function clearBubble(point) {
       count < area * (quoteMode ? 0.65 : 0.25) ||
       left === 0 || top === 0 || right === width - 1 || bottom === height - 1) {
     const regionName = quoteMode ? "caption box" : "bubble";
-    status.textContent = `Couldn’t isolate that ${regionName}. Click a blank area inside it or use Fill rectangle.`;
+    status.textContent = `Couldn’t isolate that ${regionName}. Click a blank area inside it or drag over the lettering.`;
     return;
   }
 
@@ -103,8 +100,8 @@ function clearBubble(point) {
   renderPreview();
 }
 
-function remember(x, y, width, height, regions = [{ x, y, width, height }]) {
-  history.push({ x, y, pixels: source.getImageData(x, y, width, height), regions });
+function remember(x, y, width, height) {
+  history.push({ region: { x, y, width, height }, pixels: source.getImageData(x, y, width, height) });
   undo.disabled = false;
 }
 
@@ -133,6 +130,10 @@ function rectangle(start, end) {
   };
 }
 
+function isRectangleDrag(event) {
+  return Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) >= 4;
+}
+
 export async function openOmniEditor(image, runId, lettering = "speech") {
   if (!image || opening || editor.open) return;
   opening = true;
@@ -145,24 +146,21 @@ export async function openOmniEditor(image, runId, lettering = "speech") {
       art.height = artwork.naturalHeight;
       source.drawImage(artwork, 0, 0);
       history.length = 0;
+      automaticCaptionRegions.length = 0;
       undo.disabled = true;
-      tool.value = "bubble";
       videoStatus.textContent = "";
       quoteMode = lettering === "caption";
       const regionName = quoteMode ? "caption box" : "speech bubble";
-      clearOption.textContent = quoteMode ? "Clear caption box" : "Clear bubble";
       instructions.textContent = quoteMode
-        ? "Click a blank spot inside a caption box to fill its interior white. Use Fill rectangle to draw a white area manually."
-        : "Click a blank spot inside a speech bubble to clear any remaining lettering. Use Fill rectangle to cover text by dragging from a clean spot.";
+        ? "Caption boxes are cleared automatically. Click inside a missed box or drag to fill an area white."
+        : "Speech bubbles are cleared automatically. Click inside a missed bubble or drag from a clean spot to cover remaining text.";
       const pixels = source.getImageData(0, 0, art.width, art.height);
-      const regions = [];
       const cleared = quoteMode
-        ? clearCaptionBoxes(pixels, ({ left, top, width, height }) => regions.push({ x: left, y: top, width, height }))
+        ? clearCaptionBoxes(pixels, ({ left, top, width, height }) => {
+          automaticCaptionRegions.push({ x: left, y: top, width, height });
+        })
         : clearSpeechBubbles(pixels);
-      if (cleared) {
-        remember(0, 0, art.width, art.height, regions);
-        source.putImageData(pixels, 0, 0);
-      }
+      if (cleared) source.putImageData(pixels, 0, 0);
       status.textContent = cleared
         ? `Cleared ${cleared} ${regionName}${cleared === 1 ? "" : quoteMode ? "es" : "s"}. Check the preview for remaining lettering.`
         : `Check the preview and click inside any ${regionName} that still has lettering.`;
@@ -176,46 +174,32 @@ export async function openOmniEditor(image, runId, lettering = "speech") {
   }
 }
 
-open.addEventListener("click", async () => {
-  open.disabled = true;
-  try {
-    await openOmniEditor(open.dataset.image, open.dataset.runId, open.dataset.lettering);
-  } catch {
-    const pageStatus = document.querySelector("#status");
-    pageStatus.textContent = "Couldn’t open the comic artwork. Try again.";
-    pageStatus.hidden = false;
-    pageStatus.classList.add("error");
-  } finally {
-    open.disabled = false;
-  }
-});
-
 document.querySelector("#close-omni").addEventListener("click", () => editor.close());
 
 art.addEventListener("pointerdown", event => {
   if (event.button !== 0 || !event.isPrimary) return;
-  const start = pointAt(event);
-  if (tool.value === "bubble") {
-    clearBubble(start);
-    return;
-  }
   art.setPointerCapture(event.pointerId);
-  drag = { start, pointer: event.pointerId };
+  drag = { start: pointAt(event), pointer: event.pointerId, clientX: event.clientX, clientY: event.clientY };
 });
 
 art.addEventListener("pointermove", event => {
   if (drag?.pointer !== event.pointerId) return;
+  selection.hidden = !isRectangleDrag(event);
+  if (selection.hidden) return;
   const { x, y, width, height } = rectangle(drag.start, pointAt(event));
   selection.style.left = `${100 * x / art.width}%`;
   selection.style.top = `${100 * y / art.height}%`;
   selection.style.width = `${100 * width / art.width}%`;
   selection.style.height = `${100 * height / art.height}%`;
-  selection.hidden = false;
 });
 
 art.addEventListener("pointerup", event => {
   if (drag?.pointer !== event.pointerId) return;
   const { start } = drag;
+  if (!isRectangleDrag(event)) {
+    clearBubble(start);
+    return;
+  }
   const { x, y, width, height } = rectangle(start, pointAt(event));
   if (width === 1 && height === 1) return;
   if (quoteMode) {
@@ -232,8 +216,9 @@ art.addEventListener("lostpointercapture", () => {
 });
 
 undo.addEventListener("click", () => {
-  const { x, y, pixels } = history.pop();
-  source.putImageData(pixels, x, y);
+  const edit = history.pop();
+  if (!edit) return;
+  source.putImageData(edit.pixels, edit.region.x, edit.region.y);
   undo.disabled = history.length === 0;
   status.textContent = "";
   renderPreview();
@@ -264,8 +249,8 @@ generate.addEventListener("click", async () => {
   videoStatus.textContent = "Omni is generating your video…";
   try {
     const image = preview.toDataURL("image/png").split(",", 2)[1];
-    const caption_regions = quoteMode ? history.flatMap(edit => edit.regions) : [];
-    const { path, video } = await mediaRequest(`/api/runs/${runId}/omni`, {
+    const caption_regions = quoteMode ? [...automaticCaptionRegions, ...history.map(edit => edit.region)] : [];
+    const { path, video } = await requestJson(`/api/runs/${runId}/omni`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ image, caption_regions }),
@@ -290,7 +275,7 @@ process.addEventListener("click", async () => {
   process.disabled = true;
   videoStatus.textContent = "Processing MOV and GIF…";
   try {
-    await processMovie(runId, movie);
+    await processMovie(runId, movie, quoteMode && shouldReplaceText(runId));
     if (loadedRun === runId) videoStatus.textContent = "MOV and GIF saved. Find them in the gallery.";
   } catch (error) {
     if (loadedRun === runId) videoStatus.textContent = error.message;
