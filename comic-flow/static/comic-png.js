@@ -1,0 +1,122 @@
+export function contextHeading(kind, recipient) {
+  if (kind === "Greeting" && recipient) return `Dear ${recipient}`;
+  const name = { objectives: "Lesson objective", definitions: "Key term definition" }[kind];
+  return (name ?? kind ?? "Lesson objective").replace(/\b[a-z]/gu, letter => letter.toUpperCase());
+}
+
+function captionLines(context, value, maxWidth) {
+  const graphemes = new Intl.Segmenter();
+  const lines = [];
+  for (const paragraph of value.split(/\r\n|\r|\n/u)) {
+    let line = "";
+    for (const part of paragraph.match(/\S+|[^\S\n]+/gu) ?? []) {
+      if (line && context.measureText(line + part).width > maxWidth) {
+        lines.push(line);
+        line = "";
+      }
+      if (context.measureText(line + part).width <= maxWidth) {
+        line += part;
+        continue;
+      }
+      for (const { segment } of graphemes.segment(part)) {
+        if (line && context.measureText(line + segment).width > maxWidth) {
+          lines.push(line);
+          line = "";
+        }
+        line += segment;
+      }
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+export async function renderComicPng(canvas, image, title, captionText, request, lessonTitle = title.textContent) {
+  const artwork = new Image();
+  artwork.src = image;
+  const value = captionText.textContent;
+  const direction = getComputedStyle(captionText).direction;
+  const titleDirection = getComputedStyle(title).direction;
+  const style = getComputedStyle(document.querySelector("#caption"));
+  const headingStyle = getComputedStyle(document.querySelector("#caption-heading"));
+  const titleStyle = getComputedStyle(document.querySelector("#comic-title"));
+  const captionTextStyle = getComputedStyle(document.querySelector("#caption-text"));
+  const heading = contextHeading(request.kind, request.recipient);
+  await artwork.decode();
+  const width = artwork.naturalWidth;
+  const margin = Math.max(12, Math.round(width * 0.035));
+  canvas.width = width + margin * 2;
+  const context = canvas.getContext("2d");
+  const padding = Math.round(width * 0.045);
+  const border = Math.max(2, Math.round(width * 0.006));
+  const inset = padding + border;
+  const gap = Math.round(width * 0.02);
+  const fontSize = Math.round(width * 0.038);
+  const lineHeight = fontSize * 1.35;
+  const font = `${style.fontStyle} ${style.fontWeight} ${fontSize}px ${style.fontFamily}`;
+  const headingSize = Math.round(width * 0.027);
+  const headingFont = `${headingStyle.fontWeight} ${headingSize}px ${headingStyle.fontFamily}`;
+  const headingHeight = Math.round(headingSize * 1.75);
+  const headingPadding = Math.round(headingSize * 0.65);
+  const titleSize = Math.round(width * 0.052);
+  const titleFont = `${titleStyle.fontStyle} ${titleStyle.fontWeight} ${titleSize}px ${titleStyle.fontFamily}`;
+  const titleLineHeight = titleSize * 1.15;
+  context.font = titleFont;
+  const titleLines = captionLines(context, lessonTitle, width);
+  context.font = font;
+  const lines = captionLines(context, value, width - inset * 2);
+  const topInset = Math.max(inset, Math.ceil(headingHeight / 2) + gap);
+  const frameHeight = Math.ceil(lines.length * lineHeight + topInset + inset);
+  const frameTop = Math.ceil(margin + titleLines.length * titleLineHeight + gap + headingHeight / 2);
+  const artworkTop = value
+    ? frameTop + frameHeight + gap
+    : Math.ceil(margin + titleLines.length * titleLineHeight + gap);
+  canvas.height = artworkTop + artwork.naturalHeight + margin;
+  context.fillStyle = "#fffcf4";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = titleStyle.color;
+  context.font = titleFont;
+  context.direction = titleDirection;
+  context.textAlign = "left";
+  context.textBaseline = "middle";
+  for (const [index, line] of titleLines.entries()) {
+    context.fillText(line, margin, margin + (index + 0.5) * titleLineHeight);
+  }
+  context.drawImage(artwork, margin, artworkTop);
+  if (!value) return;
+  context.fillStyle = style.borderTopColor;
+  context.fillRect(margin, frameTop, width, frameHeight);
+  context.fillStyle = style.backgroundColor;
+  context.fillRect(margin + border, frameTop + border, width - border * 2, frameHeight - border * 2);
+  context.font = headingFont;
+  context.direction = "ltr";
+  context.textAlign = "left";
+  context.fillStyle = headingStyle.backgroundColor;
+  const headingLeft = margin + inset;
+  const headingWidth = Math.min(width - inset * 2, Math.ceil(context.measureText(heading).width) + headingPadding * 2);
+  context.fillRect(headingLeft, frameTop - headingHeight / 2, headingWidth, headingHeight);
+  context.fillStyle = headingStyle.color;
+  context.fillText(heading, headingLeft + headingPadding, frameTop, headingWidth - headingPadding * 2);
+  context.font = font;
+  context.fillStyle = captionTextStyle.color;
+  context.direction = direction;
+  context.textAlign = "start";
+  context.textBaseline = "middle";
+  const textStart = margin + (direction === "rtl" ? width - inset : inset);
+  for (const [index, line] of lines.entries()) {
+    context.fillText(line, textStart, frameTop + topInset + (index + 0.5) * lineHeight);
+  }
+}
+
+export async function downloadComicPng(canvas, id) {
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+  if (!blob) throw new Error("PNG export failed.");
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `comic-${id.slice(0, 8)}.png`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

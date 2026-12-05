@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Comic Flow</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" type="module"></script>
+  <script src="/static/omni.js?v=2" type="module"></script>
+  <script src="/static/gallery.js?v=2" type="module"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Comic Flow<span>.</span></h1>
+      <p>Turn a goal, quote, or greeting into a comic.</p>
+      <button type="button" class="secondary" id="toggle-gallery" aria-controls="gallery" aria-expanded="false">Media gallery</button>
+    </header>
+    <div class="workspace">
+      <form id="lesson">
+        <label for="lesson-title">Comic title</label>
+        <input id="lesson-title" name="lesson_title" type="text" value="Your lesson" maxlength="40">
+        <label for="kind">Context type</label>
+        <select id="kind" name="kind">
+          <!-- context-options -->
+        </select>
+        <label for="text" id="text-label">Lesson objective</label>
+        <textarea id="text" name="text" rows="6" required maxlength="3200"></textarea>
+        <div id="author-field" hidden>
+          <label for="author">Author (optional)</label>
+          <input id="author" name="author" type="text" maxlength="80" disabled>
+        </div>
+        <div id="recipient-field" hidden>
+          <label for="recipient">Recipient’s name</label>
+          <input id="recipient" name="recipient" type="text" maxlength="80" required disabled>
+        </div>
+        <label for="character">Character</label>
+        <select id="character" name="character">
+          <!-- character-options -->
+        </select>
+        <label for="art-style">Art style</label>
+        <select id="art-style" name="art_style">
+          <option value="anime">Anime (color)</option>
+          <option value="manga">Manga (black and white)</option>
+        </select>
+        <button class="primary" type="submit">Write script</button>
+      </form>
+      <section id="output" aria-labelledby="output-title">
+        <div class="output-bar">
+          <h2 id="output-title">Review script</h2>
+          <button type="button" class="secondary" id="fullscreen" hidden>Full screen</button>
+          <button type="button" class="secondary" id="open-omni" hidden>Prepare for Omni</button>
+          <button type="button" class="secondary" id="download-png" aria-label="Download PNG" title="Download PNG" hidden>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+            </svg>
+          </button>
+        </div>
+        <p id="status" role="status">Your three-panel script will appear here.</p>
+        <div id="review" hidden>
+          <ol id="panels" aria-label="Comic panels"></ol>
+          <div class="review-actions">
+            <button type="button" class="primary" id="approve">Approve script and generate image</button>
+            <button type="button" class="secondary" id="try-variant">Try a different story</button>
+          </div>
+        </div>
+        <div id="comic" hidden>
+          <figure>
+            <figcaption>
+              <h2 id="comic-title" class="lesson-title" dir="auto"></h2>
+              <div id="caption">
+                <span id="caption-heading"></span>
+                <p id="caption-text" dir="auto"></p>
+              </div>
+            </figcaption>
+            <img id="art" alt="">
+          </figure>
+        </div>
+      </section>
+    </div>
+    <section id="gallery" aria-labelledby="gallery-title" hidden>
+      <div class="gallery-header">
+        <h2 id="gallery-title" tabindex="-1">Media gallery</h2>
+        <button type="button" class="secondary" id="refresh-gallery">Refresh</button>
+      </div>
+      <p id="gallery-status" role="status"></p>
+      <div id="gallery-grid"></div>
+    </section>
+  </main>
+  <dialog id="presentation" aria-labelledby="comic-title"></dialog>
+  <dialog id="omni-editor" aria-labelledby="omni-title">
+    <div class="omni-bar">
+      <h2 id="omni-title">Prepare for Gemini Omni</h2>
+      <button type="button" class="secondary" id="close-omni">Close</button>
+    </div>
+    <div class="omni-workspace">
+      <div>
+        <p id="omni-instructions">Click a blank spot inside a bubble to clear any remaining lettering. Use Fill rectangle to cover text by dragging from a clean spot.</p>
+        <p id="omni-status" role="status"></p>
+        <div class="omni-bar">
+          <select id="omni-tool" aria-label="Lettering removal tool">
+            <option value="bubble">Clear bubble</option>
+            <option value="rectangle">Fill rectangle</option>
+          </select>
+          <button type="button" class="secondary" id="omni-undo" disabled>Undo</button>
+        </div>
+        <div class="omni-source">
+          <canvas id="omni-art" role="img" aria-label="Comic artwork editor" aria-describedby="omni-instructions"></canvas>
+          <span id="omni-selection" hidden aria-hidden="true"></span>
+        </div>
+      </div>
+      <div>
+        <canvas id="omni-preview" role="img" aria-label="Landscape PNG preview"></canvas>
+        <div class="omni-actions">
+          <button type="button" class="primary" id="omni-generate">Generate video with Omni</button>
+          <button type="button" class="secondary" id="omni-process" hidden>Process movie</button>
+          <button type="button" class="secondary" id="omni-download">Download 16:9 PNG</button>
+        </div>
+        <p class="omni-next" id="omni-video-status" role="status"></p>
+        <p class="omni-next">You can also upload the PNG in <a href="https://gemini.google.com/" target="_blank" rel="noopener noreferrer">Gemini</a> using Create video.</p>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

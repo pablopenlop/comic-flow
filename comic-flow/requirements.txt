@@ -1,0 +1,4 @@
+fastapi<1
+uvicorn<1
+pydantic-ai-slim[openai]>=2,<3
+Pillow>=10.1
