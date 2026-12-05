@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from pydantic_ai import Agent, ModelRetry, NativeOutput
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.settings import ModelSettings
 
 from constants import (
     ART_STYLE_PROMPTS,
@@ -29,6 +31,7 @@ from constants import (
     TITLE_MAX_LENGTH,
     VARIATION_INSTRUCTIONS,
     ArtStyle,
+    TextModelProvider,
 )
 
 
@@ -234,6 +237,7 @@ def reject_repeated_story(panels: Sequence[Panel], previous_stories: Sequence[St
 
 async def write_comic(
     request: ComicRequest, api_key: str, model_name: str, previous_stories: Sequence[Storyboard] = (),
+    *, provider: TextModelProvider,
 ) -> Storyboard:
     source = request.model_dump(include={"kind", "character", "text"})
     if request.kind == GOAL_TYPE:
@@ -246,14 +250,20 @@ async def write_comic(
         source["previous_stories"] = [story.model_dump(mode="json") for story in previous_stories]
     prompt = json.dumps(source, ensure_ascii=False)
     variation = f"\n{VARIATION_INSTRUCTIONS}" if previous_stories else ""
-    async with AsyncOpenAI(
-        api_key=api_key, base_url="https://api.deepseek.com", max_retries=0, timeout=90.0,
-    ) as client:
-        model = OpenAIResponsesModel(model_name, provider=DeepSeekProvider(openai_client=client))
+    model_settings: ModelSettings = {}
+    if provider == "deepseek":
+        base_url = "https://api.deepseek.com"
+        provider_class = DeepSeekProvider
+        model_settings["thinking"] = False
+    else:
+        base_url = "https://api.openai.com/v1"
+        provider_class = OpenAIProvider
+    async with AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=90.0) as client:
+        model = OpenAIResponsesModel(model_name, provider=provider_class(openai_client=client))
         if request.kind in QUOTE_TYPES:
             writer = Agent(
                 model, instructions=QUOTE_INSTRUCTIONS + variation, output_type=NativeOutput(QuoteDraft, strict=True),
-                model_settings={"thinking": False}, retries=1,
+                model_settings=model_settings, retries=1,
             )
 
             @writer.output_validator
@@ -273,7 +283,7 @@ async def write_comic(
             model,
             instructions=f"{instructions}\n{SPEECH_FORMAT}{variation}",
             output_type=NativeOutput(SpokenStoryboard, strict=True),
-            model_settings={"thinking": False},
+            model_settings=model_settings,
             retries=1 if previous_stories else 0,
         )
 

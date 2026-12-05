@@ -2,7 +2,6 @@
 
 from typing import Literal
 
-DEFAULT_TEXT_MODEL = "deepseek-flash"
 DEFAULT_LESSON_TITLE = "Comic title"
 TITLE_MAX_LENGTH = 50
 HEADING_MAX_LENGTH = 50
@@ -10,6 +9,7 @@ AUTHOR_MAX_LENGTH = 50
 QUOTE_MAX_LENGTH = 300
 BODY_MAX_LENGTH = 300
 ArtStyle = Literal["anime", "manga"]
+TextModelProvider = Literal["deepseek", "openai"]
 DEFAULT_ART_STYLE: ArtStyle = "anime"
 ART_STYLE_PROMPTS = {
     "anime": "Full-color anime art style.",

@@ -35,12 +35,12 @@ from constants import (
     BODY_MAX_LENGTH,
     DEFAULT_ART_STYLE,
     DEFAULT_LESSON_TITLE,
-    DEFAULT_TEXT_MODEL,
     GOAL_TYPE,
     HEADING_MAX_LENGTH,
     QUOTE_MAX_LENGTH,
     TITLE_MAX_LENGTH,
     ArtStyle,
+    TextModelProvider,
 )
 from planning import (
     ComicRequest,
@@ -134,6 +134,17 @@ def require_key(name: str, *fallback_paths: Path) -> str:
     if key := setting(name, *fallback_paths):
         return key
     raise HTTPException(503, f"Set {name} in the project’s .env file or in the server environment.")
+
+
+def text_model_config() -> tuple[TextModelProvider, str, str]:
+    provider = (setting("TEXT_MODEL_PROVIDER") or "").lower()
+    if provider != "deepseek" and provider != "openai":
+        raise HTTPException(503, "Set TEXT_MODEL_PROVIDER to deepseek or openai.")
+    model = setting("TEXT_MODEL")
+    key = setting("TEXT_MODEL_API_KEY")
+    if not model or not key:
+        raise HTTPException(503, "Set TEXT_MODEL and TEXT_MODEL_API_KEY for the selected provider.")
+    return provider, model, key
 
 
 def load_run(run_id: UUID):
@@ -365,10 +376,9 @@ def index():
 async def write_and_save_script(
     request: ComicRequest, previous_stories: tuple[Storyboard, ...] = (), variant_of: UUID | None = None,
 ):
-    writer_key = require_key("DEEPSEEK_API_KEY")
-    model_name = setting("DEEPSEEK_MODEL") or DEFAULT_TEXT_MODEL
+    provider, model_name, writer_key = text_model_config()
     try:
-        story = await write_comic(request, writer_key, model_name, previous_stories)
+        story = await write_comic(request, writer_key, model_name, previous_stories, provider=provider)
     except (APIStatusError, ModelHTTPError) as error:
         raise HTTPException(502, f"The writer returned HTTP {error.status_code}.") from error
     except (APIConnectionError, ModelConnectionError) as error:
