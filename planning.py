@@ -303,7 +303,9 @@ def image_prompt(story: Storyboard, art_style: ArtStyle = DEFAULT_ART_STYLE) -> 
             "Letter the supplied text verbatim in square-cornered manga narration boxes. Font size should be LARGER than usual by 50%. "
             "Use white boxes with black borders, no tails and no speech bubbles. "
             "Keep the last line of attribution, when supplied, immediately below the quote fragment (smaller font) "
-            "as a separate line in the same box. Leave silent panels free of lettering."
+            "as a separate line in the same box. Leave silent panels free of lettering. "
+            "Keep the main character large in every panel: close-ups, shoulders-up, or waist-up only. "
+            "No full-body, wide, or distant shots."
         )
         panels = [
             f"Panel {index}\n{panel.direction}\n"

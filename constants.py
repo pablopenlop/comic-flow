@@ -39,7 +39,11 @@ and body will appear verbatim above the comic. If the occasion is unspecified,
 celebrate without inventing personal details."""
 QUOTE_INSTRUCTIONS = """Build an epic visual sequence around the supplied quote,
 thought, or mental note, applied to the selected character in each stage direction.
-Dramatic+epic action and composition.
+Dramatic+epic action and composition. Frame the selected character in close-up,
+shoulders-up, or waist-up shots only. Keep them large in the foreground, with
+their expression or action clearly readable. Forbid full-body shots, wide shots,
+distant figures, and tiny silhouettes. Show the setting behind or around the
+character without pulling the camera back.
 **AIM FOR 3 contiguous parts, one per panel**. **Use three panels whenever possible.**
 Only if two beats feel VERY natural put
 them in panels 1 and 3 and leave panel 2 silent. For a one-word quote, use two silent
@@ -47,8 +51,9 @@ panels and place the word in panel 3. Keep the final part as short as
 possible for maximum impact. Copy the original words and punctuation exactly into
 quote_part. The application adds the surrounding quotation marks, ellipses on both
 sides of each cut, and author credit. Visualize the meaning through the action and
-composition. Add an additional character or opponent from the franchise if relevant.
-Do not add random/generic characters.
+composition. Add a second character from the same franchise and their role directly helps illustrate the quote. 
+Identify them by name in every panel they appear in. 
+Never invent or add unnamed students, opponents, bystanders, or background characters.
 All lettering is narration in square-cornered manga caption boxes."""
 VARIATION_INSTRUCTIONS = """Write a genuinely different story from the examples in previous_stories.
 Keep the supplied source and selected character. Invent a different setting, central action,
