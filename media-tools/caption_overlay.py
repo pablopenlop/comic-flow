@@ -145,7 +145,8 @@ def draw_dialogue(layer, box, dialogue, scale_x, scale_y, offset_x, offset_y, le
 
 def draw_quote_caption(image, box, dialogue, lettering):
     quote, separator, author = dialogue.rpartition("\n- ")
-    blocks = [(quote, 1), (f"- {author}", 0.75)] if separator else [(dialogue, 1)]
+    quote = quote if separator else dialogue
+    attribution = "- " + " ".join(author.split()) if separator else ""
     missing = bytes(lettering.getmask("\U0010ffff"))
     if any(bytes(lettering.getmask(char)) == missing for char in set(dialogue) if not char.isspace()):
         lettering = load_font(lettering.size, bold=True)
@@ -155,13 +156,19 @@ def draw_quote_caption(image, box, dialogue, lettering):
     height = box["height"] * 0.84
     for size in range(lettering.size, 7, -1):
         spacing = max(1, round(size * 0.12))
-        lines = []
-        for text, scale in blocks:
-            font = lettering.font_variant(size=max(7, round(size * scale)))
-            wrapped = wrap_text(text, font, width)
-            bounds = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing, align="center")
-            lines.append((wrapped, font, bounds))
-        total_height = sum(bottom - top for _, _, (_, top, _, bottom) in lines) + spacing * (len(lines) - 1)
+        attribution_gap = max(3, round(size * 0.40))
+        font = lettering.font_variant(size=size)
+        wrapped = wrap_text(quote, font, width)
+        bounds = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing, align="center")
+        lines = [(wrapped, font, bounds)]
+        if attribution:
+            for author_size in range(max(7, round(size * 0.75)), 0, -1):
+                author_font = lettering.font_variant(size=author_size)
+                bounds = draw.textbbox((0, 0), attribution, font=author_font)
+                if bounds[2] - bounds[0] <= width:
+                    break
+            lines.append((attribution, author_font, bounds))
+        total_height = sum(bottom - top for _, _, (_, top, _, bottom) in lines) + attribution_gap * (len(lines) - 1)
         if total_height <= height and all(right - left <= width for _, _, (left, _, right, _) in lines):
             break
     else:
@@ -170,7 +177,7 @@ def draw_quote_caption(image, box, dialogue, lettering):
     y = (box["top"] + box["bottom"] - total_height) / 2
     for text, font, (left, top, right, bottom) in lines:
         draw.multiline_text((x - (left + right) / 2, y - top), text, font=font, spacing=spacing, align="center", fill="#17171e")
-        y += bottom - top + spacing
+        y += bottom - top + attribution_gap
 
 
 def reletter(image, panels, font, mode):
